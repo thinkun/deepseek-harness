@@ -63,6 +63,109 @@ function lineNumbersAt(content: string, offsets: readonly number[]): number[] {
   })
 }
 
+function numberLines(lines: readonly string[], first: number): string {
+  return lines
+    .map((line, index) => `${String(first + index).padStart(6, ' ')}  ${line}`)
+    .join('\n')
+}
+
+const TOLERANT_MATCH_NOTE = 'old_str matched after normalising indentation and trailing whitespace'
+
+function leadingWhitespace(line: string): string {
+  return line.slice(0, line.length - line.trimStart().length)
+}
+
+/**
+ * The uniform indentation change that turns `expected`'s leading whitespace into
+ * `actual`'s: `+<prefix>` adds a prefix, `-<count>` strips characters. `undefined`
+ * when neither is a prefix of the other, such as tabs against spaces.
+ */
+function indentationShift(expected: string, actual: string): string | undefined {
+  if (actual.startsWith(expected)) return `+${actual.slice(expected.length)}`
+  if (expected.startsWith(actual)) return `-${expected.length - actual.length}`
+  return undefined
+}
+
+interface TolerantMatch {
+  readonly start: number
+  readonly shift: string
+}
+
+/**
+ * Line windows of `lines` that equal `search` once trailing whitespace (including a
+ * carriage return) is ignored and every non-blank line carries the same indentation
+ * shift. Blank lines contribute no indentation evidence.
+ */
+function tolerantMatches(lines: readonly string[], search: readonly string[]): TolerantMatch[] {
+  const matches: TolerantMatch[] = []
+  for (let start = 0; start < lines.length; start += 1) {
+    let shift: string | undefined
+    let matched = true
+    for (const [index, rawExpected] of search.entries()) {
+      const rawActual = lines[start + index]
+      if (rawActual === undefined) {
+        matched = false // the window runs past the end of the file
+        break
+      }
+      const expected = rawExpected.trimEnd()
+      const actual = rawActual.trimEnd()
+      if (expected.trim() !== actual.trim()) {
+        matched = false
+        break
+      }
+      if (expected.length === 0) continue
+      const lineShift = indentationShift(leadingWhitespace(expected), leadingWhitespace(actual))
+      if (lineShift === undefined || (shift !== undefined && lineShift !== shift)) {
+        matched = false
+        break
+      }
+      shift = lineShift
+    }
+    if (matched) matches.push({ start, shift: shift ?? '+' })
+  }
+  return matches
+}
+
+/** Apply the matched window's indentation shift and line ending to replacement lines. */
+function reindent(lines: readonly string[], shift: string, eol: string): string[] {
+  return lines.map((line) => {
+    if (line.trim().length === 0) return line + eol
+    if (shift.startsWith('+')) return shift.slice(1) + line + eol
+    const strip = leadingWhitespace(line).slice(0, Number(shift.slice(1))).length
+    return line.slice(strip) + eol
+  })
+}
+
+function lineSimilarity(left: string, right: string): number {
+  if (left === right) return 1
+  const limit = Math.min(left.length, right.length)
+  let common = 0
+  while (common < limit && left[common] === right[common]) common += 1
+  return common / Math.max(left.length, right.length)
+}
+
+/** Start index of the window most like `search`, or undefined when nothing resembles it. */
+function closestRegion(lines: readonly string[], search: readonly string[]): number | undefined {
+  let best: number | undefined
+  let bestScore = 0
+  for (let start = 0; start < lines.length; start += 1) {
+    let score = 0
+    for (const [index, expected] of search.entries()) {
+      const actual = lines[start + index]
+      if (actual === undefined) {
+        score = 0 // a window that runs past the end of the file never qualifies
+        break
+      }
+      score += lineSimilarity(expected.trim(), actual.trim())
+    }
+    if (score > bestScore) {
+      best = start
+      bestScore = score
+    }
+  }
+  return best
+}
+
 class MutationPolicy {
   private readonly policy: SandboxPolicyService | undefined
 
@@ -177,10 +280,7 @@ function formatFileView(
       : allLines.slice(initialLine - 1, finalLine)
     prompt += ` with view_range=[${initialLine}, ${finalLine}]`
   }
-  const numbered = lines
-    .map((line, index) => `${String(initialLine + index).padStart(6, ' ')}  ${line}`)
-    .join('\n')
-  return maybeTruncate(`${prompt}:\n${numbered}\n`, maxOutputChars)
+  return maybeTruncate(`${prompt}:\n${numberLines(lines, initialLine)}\n`, maxOutputChars)
 }
 
 async function listDirectory(
@@ -294,13 +394,6 @@ async function replaceInFile(
   }
   const before = await ctx.fs.readText(target, exec.signal)
   const offsets = matchOffsets(before, oldValue)
-  const offset = offsets[0]
-  if (offset === undefined) {
-    throw new FsError(
-      `No replacement was performed, old_str \`${oldValue}\` did not appear verbatim in ${target.displayPath}.`,
-      'FS_EDIT_NOT_FOUND',
-    )
-  }
   if (offsets.length > 1) {
     const lines = lineNumbersAt(before, offsets)
     throw new FsError(
@@ -308,11 +401,49 @@ async function replaceInFile(
       'FS_AMBIGUOUS_EDIT',
     )
   }
+  const offset = offsets[0]
+  let after: string
+  let note = ''
+  if (offset !== undefined) {
+    after = before.slice(0, offset) + newValue + before.slice(offset + oldValue.length)
+  } else {
+    // A literal miss is usually a model re-typing the lines from memory. Accept the
+    // single window that differs only by trailing whitespace, line endings, or a
+    // uniform indentation shift; otherwise point at the region that resembles it.
+    const lines = before.split('\n')
+    const search = oldValue.split('\n')
+    const candidates = tolerantMatches(lines, search)
+    if (candidates.length > 1) {
+      const starts = candidates.map(candidate => candidate.start + 1)
+      throw new FsError(
+        `No replacement was performed. old_str \`${oldValue}\` matched lines [${starts.join(', ')}] after normalising indentation and trailing whitespace. Please include enough context to make it unique`,
+        'FS_AMBIGUOUS_EDIT',
+      )
+    }
+    const match = candidates[0]
+    if (match === undefined) {
+      const start = closestRegion(lines, search)
+      const hint = start === undefined
+        ? ''
+        : ` The closest match is at lines ${start + 1}-${start + search.length}:\n${numberLines(lines.slice(start, start + search.length), start + 1)}\nCopy old_str exactly from a view of those lines: every line must match character for character, including leading whitespace and markup such as backticks.`
+      throw new FsError(
+        `No replacement was performed, old_str \`${oldValue}\` did not appear verbatim in ${target.displayPath}.${hint}`,
+        'FS_EDIT_NOT_FOUND',
+      )
+    }
+    const eol = lines.slice(match.start, match.start + 1).some(line => line.endsWith('\r')) ? '\r' : ''
+    after = [
+      ...lines.slice(0, match.start),
+      ...reindent(newValue.split('\n'), match.shift, eol),
+      ...lines.slice(match.start + search.length),
+    ].join('\n')
+    note = ` (${TOLERANT_MATCH_NOTE})`
+  }
   let outcome
   try {
     outcome = await ctx.fs.writeText(
       target,
-      before.slice(0, offset) + newValue + before.slice(offset + oldValue.length),
+      after,
       intent === undefined
         ? { kind: 'replaceIfVersion', version: info.version }
         : { kind: 'replaceIfVersion', version: intent.version },
@@ -323,7 +454,7 @@ async function replaceInFile(
     throw policy.mapError(error, sandboxPolicy)
   }
   ctx.emit('fs/observed', target, { kind: 'present', version: outcome.version }, exec)
-  return `The file ${target.displayPath} has been edited successfully.`
+  return `The file ${target.displayPath} has been edited successfully${note}.`
 }
 
 async function insertInFile(

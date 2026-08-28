@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/proposed/feature/2026-08-29-str-replace-tolerant-match.md
+2026-08-29-str-replace-tolerant-match.md: defce65533cdecd8068990b38159745cb1712f81
+2026-08-29-str-replace-tolerant-match.zh.md: 37be5bf6da5e5afb60a0680d38c004020a1306a5

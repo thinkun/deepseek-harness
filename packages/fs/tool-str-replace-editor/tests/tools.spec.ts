@@ -637,3 +637,125 @@ describe('tool-str-replace-editor', () => {
     }).toThrow('description must be non-empty')
   })
 })
+
+describe('str_replace tolerant matching', () => {
+  it('applies the single window that differs only by a uniform indentation shift', async () => {
+    const { ctx, root, owner } = await setup()
+    const file = join(root, 'indent.py')
+    await writeFile(file, 'def f():\n    if x:\n        return 1\n    return 0\n')
+    const result = await call(ctx, owner, {
+      command: 'str_replace',
+      path: file,
+      old_str: 'if x:\n    return 1',
+      new_str: 'if y:\n    return 2',
+    })
+    expect(result.isError).toBeFalsy()
+    expect(text(result)).toBe(
+      `The file ${file} has been edited successfully (old_str matched after normalising indentation and trailing whitespace).`,
+    )
+    expect(await readFile(file, 'utf8')).toBe('def f():\n    if y:\n        return 2\n    return 0\n')
+  })
+
+  it('strips surplus indentation, ignores trailing whitespace, and keeps CRLF endings', async () => {
+    const { ctx, root, owner } = await setup()
+    const file = join(root, 'crlf.txt')
+    await writeFile(file, '  a  \r\n  b\r\nc\r\n')
+    const result = await call(ctx, owner, {
+      command: 'str_replace',
+      path: file,
+      old_str: '    a\n    b',
+      new_str: '    x\n\n z',
+    })
+    expect(result.isError).toBeFalsy()
+    expect(await readFile(file, 'utf8')).toBe('  x\r\n\r\nz\r\nc\r\n')
+  })
+
+  it('accepts a whitespace-only old_str window', async () => {
+    const { ctx, root, owner } = await setup()
+    const file = join(root, 'blank.txt')
+    await writeFile(file, 'x\n \n  \ny')
+    const result = await call(ctx, owner, {
+      command: 'str_replace',
+      path: file,
+      old_str: '\t\n\t',
+      new_str: 'z',
+    })
+    expect(result.isError).toBeFalsy()
+    expect(await readFile(file, 'utf8')).toBe('x\nz\ny')
+  })
+
+  it('refuses an ambiguous normalised match', async () => {
+    const { ctx, root, owner } = await setup()
+    const file = join(root, 'ambiguous.txt')
+    await writeFile(file, '  same\n  other\nx\n  same\n  other')
+    const result = await call(ctx, owner, {
+      command: 'str_replace',
+      path: file,
+      old_str: 'same\nother',
+      new_str: 'z',
+    })
+    expect(result.isError).toBe(true)
+    expect(text(result)).toContain(
+      'old_str `same\nother` matched lines [1, 4] after normalising indentation and trailing whitespace',
+    )
+    expect(await readFile(file, 'utf8')).toBe('  same\n  other\nx\n  same\n  other')
+  })
+
+  it('points at the closest region when old_str was re-typed with different content', async () => {
+    const { ctx, root, owner } = await setup()
+    const file = join(root, 'plan.md')
+    await writeFile(
+      file,
+      '- **Pruned.**\n  `apps/alpha, apps/beta,\n  libs/core, libs/shared,\n  tools/ci, tools/docs`.\n- next',
+    )
+    const result = await call(ctx, owner, {
+      command: 'str_replace',
+      path: file,
+      old_str: '  `libs/core, libs/shared,\n  tools/ci, tools/docs`.',
+      new_str: 'z',
+    })
+    expect(result.isError).toBe(true)
+    expect(text(result)).toContain(`did not appear verbatim in ${file}. The closest match is at lines 3-4:\n`)
+    expect(text(result)).toContain(
+      '     3    libs/core, libs/shared,\n     4    tools/ci, tools/docs`.\nCopy old_str exactly from a view of those lines',
+    )
+
+    const tabs = join(root, 'tabs.txt')
+    await writeFile(tabs, '\tfoo\n\tbar\n  a\n    b')
+    const mixed = await call(ctx, owner, {
+      command: 'str_replace',
+      path: tabs,
+      old_str: '  foo\n  bar',
+      new_str: 'z',
+    })
+    expect(text(mixed)).toContain('The closest match is at lines 1-2:')
+    const uneven = await call(ctx, owner, {
+      command: 'str_replace',
+      path: tabs,
+      old_str: 'a\nb',
+      new_str: 'z',
+    })
+    expect(text(uneven)).toContain('The closest match is at lines 3-4:')
+    expect(await readFile(tabs, 'utf8')).toBe('\tfoo\n\tbar\n  a\n    b')
+  })
+
+  it('omits the hint when nothing resembles old_str or the file is too short', async () => {
+    const { ctx, root, owner } = await setup()
+    const file = join(root, 'short.txt')
+    await writeFile(file, 'x\ny\nz')
+    const unrelated = await call(ctx, owner, {
+      command: 'str_replace',
+      path: file,
+      old_str: 'q\nr',
+      new_str: 'w',
+    })
+    expect(text(unrelated)).toBe(`Error: No replacement was performed, old_str \`q\nr\` did not appear verbatim in ${file}.`)
+    const longer = await call(ctx, owner, {
+      command: 'str_replace',
+      path: file,
+      old_str: 'x\ny\nz\nextra',
+      new_str: 'w',
+    })
+    expect(text(longer)).toBe(`Error: No replacement was performed, old_str \`x\ny\nz\nextra\` did not appear verbatim in ${file}.`)
+  })
+})
